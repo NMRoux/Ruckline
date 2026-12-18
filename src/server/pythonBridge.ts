@@ -5,6 +5,7 @@ const ALLOWED_COMMANDS = new Set([
   'catalog',
   'score_batch',
   'backtest',
+  'optimize',
   'train_defaults',
   'predict',
   'fetch_feeds',

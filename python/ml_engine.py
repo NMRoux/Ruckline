@@ -527,43 +527,52 @@ def train_model_artifact(
     d = len(FEATURE_NAMES)
 
     if algorithm == "elo_dynamic":
-        # Calibrate home advantage on train_rows via grid search for minimum Brier score
-        best_ha = float(params.get("home_advantage", 50.0))
-        best_brier = 999.0
-        for ha in [25.0, 40.0, 50.0, 62.0, 75.0]:
-            brier = 0.0
-            for r in train_rows:
-                p = 1.0 / (1.0 + math.pow(10.0, -(r["pre_elo_home"] + ha - r["pre_elo_away"]) / 400.0))
-                brier += (p - r["binary_y"]) ** 2
-            brier /= max(1, len(train_rows))
-            if brier < best_brier:
-                best_brier = brier
-                best_ha = ha
+        if "home_advantage" in params and params["home_advantage"] is not None:
+            best_ha = float(params["home_advantage"])
+        else:
+            # Calibrate home advantage on train_rows via grid search for minimum Brier score
+            best_ha = 50.0
+            best_brier = 999.0
+            for ha in [25.0, 40.0, 50.0, 62.0, 75.0]:
+                brier = 0.0
+                for r in train_rows:
+                    p = 1.0 / (1.0 + math.pow(10.0, -(r["pre_elo_home"] + ha - r["pre_elo_away"]) / 400.0))
+                    brier += (p - r["binary_y"]) ** 2
+                brier /= max(1, len(train_rows))
+                if brier < best_brier:
+                    best_brier = brier
+                    best_ha = ha
         return {
             "algorithm": algorithm,
             "home_advantage": best_ha,
+            "k_factor": float(params.get("k_factor", 28.0)),
             "draw_scale": float(params.get("draw_scale", 0.045)),
             "feature_importance": {"elo_diff": 0.82, "home_advantage": 0.18},
         }
 
     if algorithm == "glicko2_rating":
-        best_ha = float(params.get("home_advantage", 48.0))
-        best_brier = 999.0
-        q = math.log(10.0) / 400.0
-        for ha in [25.0, 40.0, 50.0, 65.0]:
-            brier = 0.0
-            for r in train_rows:
-                comb_rd = math.sqrt(r["pre_rd_home"] ** 2 + r["pre_rd_away"] ** 2)
-                g_val = 1.0 / math.sqrt(1.0 + 3.0 * (q * q) * (comb_rd ** 2) / (math.pi ** 2))
-                p = 1.0 / (1.0 + math.pow(10.0, -g_val * (r["pre_glicko_home"] + ha - r["pre_glicko_away"]) / 400.0))
-                brier += (p - r["binary_y"]) ** 2
-            brier /= max(1, len(train_rows))
-            if brier < best_brier:
-                best_brier = brier
-                best_ha = ha
+        if "home_advantage" in params and params["home_advantage"] is not None:
+            best_ha = float(params["home_advantage"])
+        else:
+            best_ha = 48.0
+            best_brier = 999.0
+            q = math.log(10.0) / 400.0
+            for ha in [25.0, 40.0, 50.0, 65.0]:
+                brier = 0.0
+                for r in train_rows:
+                    comb_rd = math.sqrt(r["pre_rd_home"] ** 2 + r["pre_rd_away"] ** 2)
+                    g_val = 1.0 / math.sqrt(1.0 + 3.0 * (q * q) * (comb_rd ** 2) / (math.pi ** 2))
+                    p = 1.0 / (1.0 + math.pow(10.0, -g_val * (r["pre_glicko_home"] + ha - r["pre_glicko_away"]) / 400.0))
+                    brier += (p - r["binary_y"]) ** 2
+                brier /= max(1, len(train_rows))
+                if brier < best_brier:
+                    best_brier = brier
+                    best_ha = ha
         return {
             "algorithm": algorithm,
             "home_advantage": best_ha,
+            "initial_rd": float(params.get("initial_rd", 160.0)),
+            "rd_growth": float(params.get("rd_growth", 2.0)),
             "feature_importance": {"glicko_diff": 0.74, "rating_deviation": 0.16, "home_advantage": 0.10},
         }
 
@@ -571,12 +580,16 @@ def train_model_artifact(
         avg_home = sum(r["home_score"] for r in train_rows) / max(1, len(train_rows))
         avg_away = sum(r["away_score"] for r in train_rows) / max(1, len(train_rows))
         league_avg = max(14.0, (avg_home + avg_away) / 2.0)
-        home_boost = max(1.03, min(1.28, avg_home / max(12.0, avg_away)))
+        if "home_boost" in params and params["home_boost"] is not None:
+            home_boost = max(1.0, min(1.4, float(params["home_boost"])))
+        else:
+            home_boost = max(1.03, min(1.28, avg_home / max(12.0, avg_away)))
         return {
             "algorithm": algorithm,
             "league_avg": round(league_avg, 3),
             "home_boost": round(home_boost, 3),
             "rho": float(params.get("rho", -0.06)),
+            "decay": float(params.get("decay", 0.985)),
             "feature_importance": {"attack_intensity": 0.44, "defense_intensity": 0.40, "home_boost": 0.16},
         }
 
@@ -678,21 +691,27 @@ def train_model_artifact(
         return {"algorithm": algorithm, "means": means, "stds": stds, "trees": trees, "feature_importance": fi}
 
     if algorithm == "gradient_boosting":
-        n_est = int(params.get("n_estimators", 28))
-        lr = float(params.get("learning_rate", 0.12))
-        md = int(params.get("max_depth", 2))
+        n_est = max(5, min(120, int(params.get("n_estimators", 30))))
+        lr = max(0.01, min(0.5, float(params.get("learning_rate", 0.10))))
+        md = max(1, min(6, int(params.get("max_depth", 2))))
         p_init = _clip_prob(sum(y_bin) / max(1, len(y_bin)))
         f0 = math.log(p_init / (1.0 - p_init))
         F = [f0] * len(X_std)
         trees = []
         gains = [0.0] * d
         for _ in range(n_est):
-            residuals = [yi - _sigmoid(fi_val) for yi, fi_val in zip(y_bin, F)]
-            t = _fit_tree(X_std, residuals, 0, md, 5, "reg")
+            # Newton-Raphson log-odds pseudo-residuals for properly calibrated logistic boosting
+            newton_targets = []
+            for yi, fi_val in zip(y_bin, F):
+                pi = _sigmoid(fi_val)
+                hess = max(0.08, pi * (1.0 - pi))
+                step = max(-3.5, min(3.5, (yi - pi) / hess))
+                newton_targets.append(step)
+            t = _fit_tree(X_std, newton_targets, 0, md, 5, "reg")
             trees.append(t)
             _tree_feature_gains(t, gains)
             for i, xi in enumerate(X_std):
-                F[i] += lr * _predict_tree(t, xi)
+                F[i] = max(-5.0, min(5.0, F[i] + lr * _predict_tree(t, xi)))
         tot = sum(gains) or 1.0
         fi = {FEATURE_NAMES[j]: round(gains[j] / tot, 4) for j in range(d)}
         return {"algorithm": algorithm, "means": means, "stds": stds, "f0": round(f0, 5), "learning_rate": lr, "trees": trees, "feature_importance": fi}
@@ -896,11 +915,18 @@ def predict_single_row(artifact: Dict[str, Any], row: Dict[str, Any]) -> Dict[st
         winner = "away"
         top_p = p_away
 
-    # Entropy-calibrated confidence score (0-100)
-    probs = [max(1e-6, p_home), max(1e-6, p_draw), max(1e-6, p_away)]
-    entropy = -sum(p * math.log(p) for p in probs)
-    max_ent = math.log(3.0)
-    confidence = round(max(35.0, min(97.0, (1.0 - entropy / max_ent) * 100.0 + 25.0 * abs(p_home - p_away))), 1)
+    # Decisive Shannon-Brier confidence score (0-100%, no artificial floor):
+    # Measures how sharply the model separates Home vs Away after accounting for draw risk.
+    # 0% = dead-even toss-up (50/50), ~50% = clear favorite (~75/22), 80%+ = overwhelming favorite (~90/8).
+    decisive_sum = max(1e-6, p_home + p_away)
+    q = max(0.5, min(0.9999, top_p / decisive_sum))
+    h_bin = -(q * math.log(q) + (1.0 - q) * math.log(1.0 - q)) / math.log(2.0)
+    ent_certainty = math.sqrt(max(0.0, 1.0 - h_bin))
+    margin_certainty = 2.0 * q - 1.0
+    confidence = round(
+        max(1.0, min(99.0, (1.0 - p_draw) * (0.5 * margin_certainty + 0.5 * ent_certainty) * 100.0)),
+        1,
+    )
 
     return {
         "home_win_prob": round(p_home, 4),
@@ -1126,3 +1152,201 @@ def predict_upcoming_matches(
         results[str(fx["id"])] = fx_preds
 
     return {"predictions_by_match": results}
+
+
+# ---------------------------------------------------------------------------
+# Automatic Chronological Hyperparameter Optimization (Zero Leakage)
+# ---------------------------------------------------------------------------
+
+HYPERPARAM_SEARCH_GRIDS: Dict[str, List[Dict[str, Any]]] = {
+    "elo_dynamic": [
+        {"k_factor": k, "home_advantage": ha, "draw_scale": ds}
+        for ha in [25.0, 40.0, 52.0, 65.0, 78.0]
+        for ds in [0.032, 0.045, 0.058]
+        for k in [28.0]
+    ],
+    "glicko2_rating": [
+        {"home_advantage": ha, "initial_rd": rd, "rd_growth": rg}
+        for ha in [25.0, 38.0, 48.0, 60.0, 74.0]
+        for rd in [120.0, 160.0, 200.0]
+        for rg in [2.0]
+    ],
+    "dixon_coles_poisson": [
+        {"home_boost": hb, "rho": rho, "decay": 0.985}
+        for hb in [1.04, 1.09, 1.13, 1.18, 1.24]
+        for rho in [-0.10, -0.06, -0.02]
+    ],
+    "logistic_regression": [
+        {"learning_rate": lr, "l2_lambda": l2, "epochs": ep}
+        for lr in [0.03, 0.08, 0.15]
+        for l2 in [0.005, 0.02, 0.06, 0.18, 0.45]
+        for ep in [320]
+    ],
+    "ridge_margin": [
+        {"l2_lambda": l2, "learning_rate": lr, "epochs": 350}
+        for l2 in [0.2, 0.8, 2.0, 5.0, 12.0]
+        for lr in [0.02, 0.04, 0.07]
+    ],
+    "gaussian_naive_bayes": [
+        {"var_smoothing": vs}
+        for vs in [1e-5, 1e-4, 5e-4, 1e-3, 5e-3, 2e-2, 8e-2, 2e-1, 5e-1, 1.0]
+    ],
+    "cart_decision_tree": [
+        {"max_depth": md, "min_samples_leaf": msl}
+        for md in [2, 3, 4, 5, 6]
+        for msl in [4, 8, 14]
+    ],
+    "random_forest": [
+        {"n_estimators": ne, "max_depth": md, "min_samples_leaf": msl, "feature_subsample": fs}
+        for ne in [20, 35]
+        for md in [3, 4, 5]
+        for msl in [4, 8]
+        for fs in [0.65]
+    ],
+    "gradient_boosting": [
+        {"n_estimators": ne, "learning_rate": lr, "max_depth": md}
+        for ne in [15, 28, 45]
+        for lr in [0.04, 0.08, 0.14]
+        for md in [2, 3]
+    ][:14],
+    "mlp_neural_net": [
+        {"hidden_units": hu, "learning_rate": lr, "epochs": 200, "l2_lambda": l2}
+        for hu in [6, 10, 16]
+        for lr in [0.015, 0.03]
+        for l2 in [0.005, 0.03]
+    ],
+    "stacked_ensemble": [
+        {"weights": [0.22, 0.18, 0.22, 0.18, 0.20]},
+        {"weights": [0.35, 0.15, 0.25, 0.10, 0.15]},
+        {"weights": [0.15, 0.10, 0.30, 0.20, 0.25]},
+        {"weights": [0.25, 0.25, 0.25, 0.10, 0.15]},
+        {"weights": [0.10, 0.10, 0.20, 0.25, 0.35]},
+        {"weights": [0.30, 0.05, 0.35, 0.15, 0.15]},
+    ],
+}
+
+
+def _evaluate_rows(artifact: Dict[str, Any], eval_rows: List[Dict[str, Any]]) -> Dict[str, float]:
+    correct = 0
+    draws = 0
+    brier_sum = 0.0
+    logloss_sum = 0.0
+    auc_pairs: List[Tuple[float, float]] = []
+
+    for r in eval_rows:
+        pred = predict_single_row(artifact, r)
+        p_h = _clip_prob(pred["home_win_prob"] + 0.5 * pred["draw_prob"])
+        y = r["binary_y"]
+        pred_home = pred["predicted_winner"] == "home"
+        if r["label"] == 2:
+            draws += 1
+        elif (r["label"] == 1 and pred_home) or (r["label"] == 0 and not pred_home):
+            correct += 1
+        brier_sum += (p_h - y) ** 2
+        if y == 1.0:
+            logloss_sum += -math.log(max(1e-5, pred["home_win_prob"]))
+        elif y == 0.0:
+            logloss_sum += -math.log(max(1e-5, pred["away_win_prob"]))
+        else:
+            logloss_sum += -math.log(max(1e-5, pred["draw_prob"]))
+        auc_pairs.append((p_h, y))
+
+    n = max(1, len(eval_rows))
+    non_draws = max(1, len(eval_rows) - draws)
+    return {
+        "accuracy": round((correct / non_draws) * 100.0, 2),
+        "brier_score": round(brier_sum / n, 4),
+        "log_loss": round(logloss_sum / n, 4),
+        "roc_auc": _compute_auc(auc_pairs),
+    }
+
+
+def optimize_hyperparameters(
+    algorithm: str,
+    matches: List[Dict[str, Any]],
+    teams: List[Dict[str, Any]],
+    scope: str = "all",
+    train_ratio: float = 0.72,
+    objective: str = "log_loss",
+) -> Dict[str, Any]:
+    """
+    Performs zero-leakage chronological hyperparameter optimization strictly inside
+    the training partition (75% inner-train / 25% inner-validation), then evaluates
+    the winning configuration on the untouched chronological test set.
+    """
+    dataset, _ = build_chronological_features(matches, teams)
+    if scope in ("national", "club"):
+        scoped = [r for r in dataset if r["competition_tier"] == scope]
+        if len(scoped) >= 24:
+            dataset = scoped
+
+    if len(dataset) < 16:
+        raise ValueError("Not enough completed matches to run chronological hyperparameter optimization.")
+
+    split_idx = max(12, min(len(dataset) - 4, int(round(len(dataset) * max(0.5, min(0.9, train_ratio))))))
+    train_rows = dataset[:split_idx]
+    inner_split = max(8, min(len(train_rows) - 4, int(round(len(train_rows) * 0.75))))
+    inner_train = train_rows[:inner_split]
+    inner_val = train_rows[inner_split:]
+
+    algo_def = next((a for a in ALGORITHMS_CATALOG if a["id"] == algorithm), None)
+    default_params = dict(algo_def["default_params"]) if algo_def else {}
+    grid = list(HYPERPARAM_SEARCH_GRIDS.get(algorithm, [default_params]))
+    if default_params and default_params not in grid:
+        grid.insert(0, default_params)
+
+    minimize = objective in ("log_loss", "brier_score")
+    metric_key = objective if objective in ("log_loss", "brier_score", "roc_auc", "accuracy") else "log_loss"
+
+    baseline_art = train_model_artifact(algorithm, inner_train, default_params)
+    baseline_val = _evaluate_rows(baseline_art, inner_val)
+
+    trials: List[Dict[str, Any]] = []
+    best_params = default_params
+    best_val = baseline_val
+    best_score = baseline_val[metric_key]
+
+    for idx, cand in enumerate(grid, start=1):
+        art = train_model_artifact(algorithm, inner_train, cand)
+        val_m = _evaluate_rows(art, inner_val)
+        trials.append({
+            "trial": idx,
+            "params": cand,
+            "val_accuracy": val_m["accuracy"],
+            "val_brier_score": val_m["brier_score"],
+            "val_log_loss": val_m["log_loss"],
+            "val_roc_auc": val_m["roc_auc"],
+        })
+        sc = val_m[metric_key]
+        is_better = (sc < best_score) if minimize else (sc > best_score)
+        if is_better:
+            best_score = sc
+            best_params = cand
+            best_val = val_m
+
+    trials.sort(key=lambda t: t[f"val_{metric_key}"], reverse=not minimize)
+
+    # Run full out-of-sample backtest with the winning hyperparameters on untouched test set
+    final_backtest = run_backtest(
+        algorithm=algorithm,
+        matches=matches,
+        teams=teams,
+        scope=scope,
+        train_ratio=train_ratio,
+        hyperparameters=best_params,
+    )
+
+    return {
+        "algorithm": algorithm,
+        "scope": scope,
+        "objective": metric_key,
+        "trials_evaluated": len(trials),
+        "inner_train_count": len(inner_train),
+        "inner_val_count": len(inner_val),
+        "best_params": best_params,
+        "baseline_val_metrics": baseline_val,
+        "best_val_metrics": best_val,
+        "trials": trials[:8],
+        "backtest": final_backtest,
+    }
+

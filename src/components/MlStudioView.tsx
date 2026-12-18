@@ -12,15 +12,41 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Check, Loader2, Play, Save, Trash2 } from 'lucide-react';
+import { Check, Loader2, Play, Save, Sparkles, Trash2 } from 'lucide-react';
 import { authFetch, optionalAuthFetch } from '../lib/firebase.ts';
-import type { AlgorithmDefinition, BacktestResult, SavedMlModel } from '../types/rugby.ts';
+import type {
+  AlgorithmDefinition,
+  BacktestResult,
+  HyperparamOptimizationResult,
+  SavedMlModel,
+} from '../types/rugby.ts';
 import { EvBand } from './EvBand.tsx';
+import { InfoTooltip } from './InfoTooltip.tsx';
 import { SearchableSelect, type SearchableOption } from './SearchableSelect.tsx';
 
 interface MlStudioViewProps {
   isAuthenticated: boolean;
   onNotify: (msg: string) => void;
+}
+
+type OptimizationObjective = 'log_loss' | 'brier_score' | 'roc_auc' | 'accuracy';
+
+const OBJECTIVE_LABELS: Record<OptimizationObjective, string> = {
+  log_loss: 'Log-Loss (Min)',
+  brier_score: 'Brier Score (Min)',
+  roc_auc: 'ROC-AUC (Max)',
+  accuracy: 'Accuracy (Max)',
+};
+
+function formatParamSummary(params: Record<string, unknown>): string {
+  return Object.entries(params)
+    .map(([k, v]) => {
+      if (Array.isArray(v)) {
+        return `${k}=[${v.map((n) => Number(n).toFixed(2)).join(', ')}]`;
+      }
+      return `${k}=${v}`;
+    })
+    .join(' · ');
 }
 
 export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
@@ -30,9 +56,13 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
   const [scope, setScope] = useState<'all' | 'national' | 'club'>('all');
   const [trainRatio, setTrainRatio] = useState(0.72);
   const [hyperparams, setHyperparams] = useState<Record<string, number>>({});
+  const [rawCustomParams, setRawCustomParams] = useState<Record<string, unknown> | null>(null);
+  const [objective, setObjective] = useState<OptimizationObjective>('log_loss');
   const [running, setRunning] = useState(false);
+  const [optimizing, setOptimizing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<BacktestResult | null>(null);
+  const [optimization, setOptimization] = useState<HyperparamOptimizationResult | null>(null);
   const [modelName, setModelName] = useState('');
   const [error, setError] = useState<string | null>(null);
 
@@ -58,6 +88,8 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
       if (typeof v === 'number') numericDefaults[k] = v;
     }
     setHyperparams(numericDefaults);
+    setRawCustomParams(null);
+    setOptimization(null);
     setModelName(`${currentAlgoDef.name} (${scope === 'all' ? 'Global' : scope})`);
   }, [selectedAlgo, scope, algorithms.length]);
 
@@ -74,9 +106,10 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
     [algorithms]
   );
 
-  const handleRunBacktest = async () => {
+  const handleRunBacktest = async (overrideParams?: Record<string, unknown>) => {
     setRunning(true);
     setError(null);
+    const activeParams = overrideParams ?? rawCustomParams ?? hyperparams;
     try {
       const res = await fetch('/api/ml/backtest', {
         method: 'POST',
@@ -85,7 +118,7 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
           algorithm: selectedAlgo,
           scope,
           trainRatio,
-          hyperparameters: hyperparams,
+          hyperparameters: activeParams,
         }),
       });
       const json = await res.json();
@@ -101,6 +134,63 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
     }
   };
 
+  const handleAutoOptimize = async () => {
+    setOptimizing(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/ml/optimize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          algorithm: selectedAlgo,
+          scope,
+          trainRatio,
+          objective,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Hyperparameter optimization failed.');
+      const opt: HyperparamOptimizationResult = json.optimization;
+      setOptimization(opt);
+      setResult(opt.backtest);
+
+      // Sync winning numeric hyperparameters into the editor fields
+      const nextNumeric: Record<string, number> = {};
+      for (const [k, v] of Object.entries(opt.best_params || {})) {
+        if (typeof v === 'number') nextNumeric[k] = v;
+      }
+      if (Object.keys(nextNumeric).length > 0) {
+        setHyperparams(nextNumeric);
+      }
+      setRawCustomParams(opt.best_params);
+      setModelName(
+        `${currentAlgoDef?.name || selectedAlgo} (${scope === 'all' ? 'Global' : scope} · Auto-Tuned)`
+      );
+      onNotify(
+        `Evaluated ${opt.trials_evaluated} chronological validation trials — best ${objective.replace(
+          '_',
+          ' '
+        )} applied and tested out-of-sample (${opt.backtest.metrics.accuracy}% acc).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Auto-optimization failed.');
+    } finally {
+      setOptimizing(false);
+    }
+  };
+
+  const handleApplyTrial = (trialParams: Record<string, unknown>) => {
+    const nextNumeric: Record<string, number> = {};
+    for (const [k, v] of Object.entries(trialParams)) {
+      if (typeof v === 'number') nextNumeric[k] = v;
+    }
+    if (Object.keys(nextNumeric).length > 0) {
+      setHyperparams(nextNumeric);
+    }
+    setRawCustomParams(trialParams);
+    void handleRunBacktest(trialParams);
+  };
+
   const handleSaveModel = async () => {
     if (!result || !modelName.trim()) return;
     setSaving(true);
@@ -112,7 +202,7 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
           algorithm: result.algorithm,
           scope: result.scope,
           description: `${currentAlgoDef?.name || result.algorithm} trained on ${result.train_match_count} matches (${result.train_date_range}).`,
-          hyperparameters: hyperparams,
+          hyperparameters: rawCustomParams ?? hyperparams,
           backtest: result,
         }),
       });
@@ -186,8 +276,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
 
               {Object.keys(hyperparams).length > 0 && (
                 <div className="space-y-3 pt-1">
-                  <div className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#9DA4B2]">
-                    Hyperparameters · {currentAlgoDef?.name}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#9DA4B2]">
+                      Hyperparameters · {currentAlgoDef?.name}
+                    </span>
+                    {optimization && optimization.algorithm === selectedAlgo && (
+                      <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#60A5FA]">
+                        Auto-Tuned Active
+                      </span>
+                    )}
                   </div>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                     {Object.entries(hyperparams).map(([key, val]) => (
@@ -199,12 +296,11 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
                           type="number"
                           step="any"
                           value={val}
-                          onChange={(e) =>
-                            setHyperparams((prev) => ({
-                              ...prev,
-                              [key]: Number(e.target.value),
-                            }))
-                          }
+                          onChange={(e) => {
+                            const num = Number(e.target.value);
+                            setHyperparams((prev) => ({ ...prev, [key]: num }));
+                            setRawCustomParams(null);
+                          }}
                           className="ev-input mt-1.5 w-full px-3 py-2 tabular-data text-xs font-semibold"
                         />
                       </label>
@@ -214,8 +310,8 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               )}
             </div>
 
-            {/* Right: Dataset Scope, Chronological Split, Run & Save Controls */}
-            <div className="flex flex-col justify-between space-y-6 lg:col-span-5 lg:border-l lg:border-white/8 lg:pl-7">
+            {/* Right: Dataset Scope, Chronological Split, Auto-Optimize, Run & Save Controls */}
+            <div className="flex flex-col justify-between space-y-5 lg:col-span-5 lg:border-l lg:border-white/8 lg:pl-7">
               <div className="space-y-5">
                 <div>
                   <label className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#9DA4B2]">
@@ -241,9 +337,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
 
                 <div>
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
-                      Chronological Split
-                    </span>
+                    <InfoTooltip
+                      label={
+                        <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
+                          Chronological Split
+                        </span>
+                      }
+                      title="Zero-Leakage Temporal Split"
+                      description="Historical matches are sorted strictly by date. Earlier matches train the model while the most recent matches act as an unseen future test set."
+                    />
                     <span className="tabular-data font-bold text-[#FACC15]">
                       {Math.round(trainRatio * 100)}% Train / {Math.round((1 - trainRatio) * 100)}%
                       Test
@@ -260,6 +362,34 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
                   />
                 </div>
 
+                <div>
+                  <InfoTooltip
+                    label={
+                      <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
+                        Auto-Optimization Objective
+                      </span>
+                    }
+                    title="Inner Chronological Validation"
+                    description="Searches candidate hyperparameters using an inner 75%/25% chronological split strictly inside the training set so the final test set remains completely untouched."
+                  />
+                  <div className="ev-panel-deep mt-2 grid grid-cols-2 gap-1.5 p-1.5">
+                    {(Object.keys(OBJECTIVE_LABELS) as OptimizationObjective[]).map((obj) => (
+                      <button
+                        key={obj}
+                        type="button"
+                        onClick={() => setObjective(obj)}
+                        className={`rounded py-1.5 text-[11px] font-bold tracking-[0.06em] transition-colors cursor-pointer whitespace-nowrap ${
+                          objective === obj
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#9DA4B2] hover:text-white'
+                        }`}
+                      >
+                        {OBJECTIVE_LABELS[obj]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {error && (
                   <div className="rounded border border-[#E05A53]/40 bg-[#E05A53]/12 px-4 py-3 text-xs font-medium text-[#FFD7D4]">
                     {error}
@@ -268,24 +398,45 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               </div>
 
               <div className="space-y-3 border-t border-white/8 pt-5">
-                <button
-                  type="button"
-                  onClick={handleRunBacktest}
-                  disabled={running}
-                  className="ev-btn ev-btn-style1 w-full"
-                >
-                  {running ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Running Python Backtest...
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-4 w-4" />
-                      Run Chronological Backtest
-                    </>
-                  )}
-                </button>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => handleRunBacktest()}
+                    disabled={running || optimizing}
+                    className="ev-btn ev-btn-style1 w-full px-4"
+                  >
+                    {running ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Backtesting...
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-4 w-4" />
+                        Run Backtest
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAutoOptimize}
+                    disabled={running || optimizing}
+                    className="ev-btn ev-btn-blue w-full px-4"
+                  >
+                    {optimizing ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Optimizing...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" />
+                        Auto-Optimize
+                      </>
+                    )}
+                  </button>
+                </div>
 
                 {result && (
                   <div className="flex flex-col gap-2.5 sm:flex-row">
@@ -314,6 +465,85 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               </div>
             </div>
           </div>
+
+          {/* Automatic Hyperparameter Optimization Leaderboard */}
+          {optimization && (
+            <div className="mt-7 border-t border-white/8 pt-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold uppercase tracking-[0.14em] text-white">
+                    Auto-Optimization Results · {optimization.trials_evaluated} Trials Evaluated
+                  </h3>
+                  <p className="mt-1 tabular-data text-xs text-[#9DA4B2]">
+                    Inner validation ({optimization.inner_train_count} train /{' '}
+                    {optimization.inner_val_count} val matches) · Objective:{' '}
+                    <span className="font-bold text-[#60A5FA]">
+                      {OBJECTIVE_LABELS[optimization.objective]}
+                    </span>{' '}
+                    · Baseline Log-Loss {optimization.baseline_val_metrics.log_loss.toFixed(4)} →
+                    Best{' '}
+                    <span className="font-bold text-[#FACC15]">
+                      {optimization.best_val_metrics.log_loss.toFixed(4)}
+                    </span>
+                  </p>
+                </div>
+                <div className="tabular-data text-xs text-[#C4C9D4]">
+                  Winning Params:{' '}
+                  <span className="font-semibold text-white">
+                    {formatParamSummary(optimization.best_params)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="mt-4 overflow-x-auto rounded border border-white/8">
+                <table className="ev-table">
+                  <thead>
+                    <tr>
+                      <th>Rank</th>
+                      <th>Hyperparameter Configuration</th>
+                      <th className="text-right">Val Log-Loss</th>
+                      <th className="text-right">Val Brier</th>
+                      <th className="text-right">Val ROC-AUC</th>
+                      <th className="text-right">Val Acc</th>
+                      <th className="text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {optimization.trials.map((t, idx) => (
+                      <tr key={t.trial}>
+                        <td className="tabular-data font-bold text-[#FACC15]">#{idx + 1}</td>
+                        <td className="tabular-data text-xs text-white">
+                          {formatParamSummary(t.params)}
+                        </td>
+                        <td className="text-right tabular-data text-[#C4C9D4]">
+                          {t.val_log_loss.toFixed(4)}
+                        </td>
+                        <td className="text-right tabular-data text-[#C4C9D4]">
+                          {t.val_brier_score.toFixed(4)}
+                        </td>
+                        <td className="text-right tabular-data text-[#60A5FA]">
+                          {t.val_roc_auc.toFixed(3)}
+                        </td>
+                        <td className="text-right tabular-data font-semibold text-white">
+                          {t.val_accuracy.toFixed(1)}%
+                        </td>
+                        <td className="text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleApplyTrial(t.params)}
+                            disabled={running}
+                            className="text-xs font-bold uppercase tracking-[0.1em] text-[#60A5FA] hover:text-white cursor-pointer"
+                          >
+                            Apply
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       </EvBand>
 
@@ -321,12 +551,18 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
       {result && (
         <EvBand title="Backtest Diagnostics" variant="obsidian">
           <div className="space-y-7">
-            {/* 6-Column KPI Strip */}
+            {/* 6-Column KPI Strip with Hover Descriptions */}
             <div className="grid grid-cols-2 gap-4 lg:grid-cols-6">
               <div className="ev-panel p-4">
-                <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#60A5FA]">
-                  Out-of-Sample Acc
-                </div>
+                <InfoTooltip
+                  label={
+                    <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#60A5FA]">
+                      Out-of-Sample Acc
+                    </span>
+                  }
+                  title="Out-of-Sample Accuracy"
+                  description="Percentage of decisive future test matches (excluding draws) where the model correctly predicted the winning side without ever seeing those fixtures during training."
+                />
                 <div className="mt-1.5 tabular-data text-2xl font-extrabold text-white">
                   {result.metrics.accuracy.toFixed(1)}%
                 </div>
@@ -336,9 +572,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               </div>
 
               <div className="ev-panel p-4">
-                <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
-                  ROC-AUC
-                </div>
+                <InfoTooltip
+                  label={
+                    <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#9DA4B2]">
+                      ROC-AUC
+                    </span>
+                  }
+                  title="ROC Area Under Curve"
+                  description="Measures ranking separation from 0.500 (random coin flip) to 1.000 (perfect). Indicates the probability that a true home win is ranked higher than a true away win."
+                />
                 <div className="mt-1.5 tabular-data text-2xl font-extrabold text-[#60A5FA]">
                   {result.metrics.roc_auc.toFixed(3)}
                 </div>
@@ -346,9 +588,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               </div>
 
               <div className="ev-panel p-4">
-                <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
-                  Brier Score
-                </div>
+                <InfoTooltip
+                  label={
+                    <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#9DA4B2]">
+                      Brier Score
+                    </span>
+                  }
+                  title="Brier Probability Score"
+                  description="Mean squared error between predicted home win probabilities and actual match outcomes. Ranges from 0.000 (perfect) to 0.250 (coin-flip guessing). Lower is better."
+                />
                 <div className="mt-1.5 tabular-data text-2xl font-extrabold text-white">
                   {result.metrics.brier_score.toFixed(3)}
                 </div>
@@ -356,9 +604,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               </div>
 
               <div className="ev-panel p-4">
-                <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
-                  Log-Loss
-                </div>
+                <InfoTooltip
+                  label={
+                    <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#9DA4B2]">
+                      Log-Loss
+                    </span>
+                  }
+                  title="Multi-Class Log-Loss"
+                  description="Cross-entropy penalty across Home, Draw, and Away outcome probabilities. Strongly penalizes overconfident wrong picks; lower values indicate sharper calibration."
+                />
                 <div className="mt-1.5 tabular-data text-2xl font-extrabold text-white">
                   {result.metrics.log_loss.toFixed(3)}
                 </div>
@@ -366,9 +620,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               </div>
 
               <div className="ev-panel p-4">
-                <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
-                  Spread MAE
-                </div>
+                <InfoTooltip
+                  label={
+                    <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#9DA4B2]">
+                      Spread MAE
+                    </span>
+                  }
+                  title="Point-Spread Mean Absolute Error"
+                  description="Average absolute difference (in rugby points) between the model's predicted Home-minus-Away margin and the actual final match margin."
+                />
                 <div className="mt-1.5 tabular-data text-2xl font-extrabold text-[#FACC15]">
                   {result.metrics.mae_margin.toFixed(1)}
                 </div>
@@ -376,9 +636,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
               </div>
 
               <div className="ev-panel p-4">
-                <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
-                  Simulated ROI
-                </div>
+                <InfoTooltip
+                  label={
+                    <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#9DA4B2]">
+                      Simulated ROI
+                    </span>
+                  }
+                  title="Value-Bet Return on Investment"
+                  description="Net profit divided by total units staked across simulated flat 5-unit bets placed only when the model finds at least a +4% expected edge over implied market odds."
+                />
                 <div
                   className={`mt-1.5 tabular-data text-2xl font-extrabold ${
                     result.metrics.roi_pct >= 0 ? 'text-[#FACC15]' : 'text-[#EE6C65]'
@@ -397,9 +663,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
               {/* Equity Curve */}
               <div className="ev-panel p-5">
-                <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-white">
-                  Value-Bet Bankroll Curve
-                </h3>
+                <InfoTooltip
+                  label={
+                    <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-white">
+                      Value-Bet Bankroll Curve
+                    </h3>
+                  }
+                  title="Simulated Bankroll Trajectory"
+                  description="Tracks a starting 100-unit bankroll across chronological test matches when staking 5 units on fixtures where predicted probability beats market odds by >4%."
+                />
                 <p className="mt-0.5 text-xs text-[#9DA4B2]">{result.test_date_range}</p>
                 <div className="mt-4 h-56 w-full">
                   <ResponsiveContainer width="100%" height="100%">
@@ -430,9 +702,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
 
               {/* Calibration Curve */}
               <div className="ev-panel p-5">
-                <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-white">
-                  Probability Calibration
-                </h3>
+                <InfoTooltip
+                  label={
+                    <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-white">
+                      Probability Calibration
+                    </h3>
+                  }
+                  title="Reliability Diagram"
+                  description="Groups test predictions into probability buckets and compares average predicted win rate against actual observed win rate. Closer to the dashed diagonal means better calibration."
+                />
                 <p className="mt-0.5 text-xs text-[#9DA4B2]">
                   Predicted win % vs observed outcome %
                 </p>
@@ -471,9 +749,15 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
 
               {/* Feature Importance */}
               <div className="ev-panel p-5">
-                <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-white">
-                  Feature Importance
-                </h3>
+                <InfoTooltip
+                  label={
+                    <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-white">
+                      Feature Importance
+                    </h3>
+                  }
+                  title="Model Signal Attribution"
+                  description="Normalized share of predictive weight or split gain contributed by each pre-match feature (Elo/Glicko gap, rolling normalized squad score, points/tries form, H2H, rest)."
+                />
                 <p className="mt-0.5 text-xs text-[#9DA4B2]">Relative signal weight (%)</p>
                 <div className="mt-4 h-56 w-full">
                   <ResponsiveContainer width="100%" height="100%">
@@ -521,11 +805,46 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
                     <tr>
                       <th>Date</th>
                       <th>Match</th>
-                      <th className="text-right">Actual</th>
-                      <th className="text-right">Predicted</th>
-                      <th className="text-right">Home / Away Prob</th>
-                      <th className="text-right">Confidence</th>
-                      <th className="text-right">Outcome</th>
+                      <th className="text-right">
+                        <InfoTooltip
+                          align="right"
+                          label="Actual"
+                          title="Actual Final Score"
+                          description="Official full-time scoreboard result (Home – Away) from the held-out historical test match."
+                        />
+                      </th>
+                      <th className="text-right">
+                        <InfoTooltip
+                          align="right"
+                          label="Predicted"
+                          title="Model Predicted Score"
+                          description="Expected Home – Away scoreline projected strictly from pre-match features before kickoff."
+                        />
+                      </th>
+                      <th className="text-right">
+                        <InfoTooltip
+                          align="right"
+                          label="Home / Away Prob"
+                          title="Win Probabilities"
+                          description="Model-estimated pre-match probability of a Home win vs Away win (remaining share is draw probability)."
+                        />
+                      </th>
+                      <th className="text-right">
+                        <InfoTooltip
+                          align="right"
+                          label="Confidence"
+                          title="Decision Confidence (0–99%)"
+                          description="Shannon-Brier certainty measuring how decisively the model separates Home vs Away after draw risk: ~5% = near coin flip (52/44), ~50% = clear favorite (75/22), 80%+ = heavy mismatch."
+                        />
+                      </th>
+                      <th className="text-right">
+                        <InfoTooltip
+                          align="right"
+                          label="Outcome"
+                          title="Prediction Verdict"
+                          description="Whether the side assigned the higher win probability actually won the match."
+                        />
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -548,7 +867,7 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
                           {(sp.away_win_prob * 100).toFixed(0)}%
                         </td>
                         <td className="text-right tabular-data font-bold text-[#FACC15]">
-                          {sp.confidence_score.toFixed(0)}%
+                          {sp.confidence_score.toFixed(1)}%
                         </td>
                         <td
                           className={`text-right font-bold ${
@@ -587,11 +906,46 @@ export function MlStudioView({ isAuthenticated, onNotify }: MlStudioViewProps) {
                   <th>Model Name</th>
                   <th>Algorithm</th>
                   <th>Scope</th>
-                  <th className="text-right">Accuracy</th>
-                  <th className="text-right">Brier</th>
-                  <th className="text-right">ROC-AUC</th>
-                  <th className="text-right">ROI</th>
-                  <th className="text-right">Samples</th>
+                  <th className="text-right">
+                    <InfoTooltip
+                      align="right"
+                      label="Accuracy"
+                      title="Backtest Accuracy"
+                      description="Share of decisive out-of-sample test matches where the saved model correctly picked the winner."
+                    />
+                  </th>
+                  <th className="text-right">
+                    <InfoTooltip
+                      align="right"
+                      label="Brier"
+                      title="Brier Score"
+                      description="Mean squared probability error (0.000 = perfect, 0.250 = random 50/50 guessing). Lower is better."
+                    />
+                  </th>
+                  <th className="text-right">
+                    <InfoTooltip
+                      align="right"
+                      label="ROC-AUC"
+                      title="ROC-AUC Score"
+                      description="Discrimination power from 0.500 (random) to 1.000 (perfect separation between winners and losers)."
+                    />
+                  </th>
+                  <th className="text-right">
+                    <InfoTooltip
+                      align="right"
+                      label="ROI"
+                      title="Simulated Value-Bet ROI"
+                      description="Return on flat-stake simulated bets placed when the model detected a >4% edge over market odds."
+                    />
+                  </th>
+                  <th className="text-right">
+                    <InfoTooltip
+                      align="right"
+                      label="Samples"
+                      title="Train / Test Match Split"
+                      description="Number of chronological historical matches used for training vs held-out testing."
+                    />
+                  </th>
                   <th className="text-right">Action</th>
                 </tr>
               </thead>

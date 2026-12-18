@@ -1274,6 +1274,33 @@ export async function recomputeAllScoresAndRatings(
     );
   }
 
+  // Refresh implied market odds on scheduled/live fixtures from the freshly updated Elo ratings
+  const updatedEloMap = new Map(pyResult.team_ratings.map((tr) => [tr.team_id, tr.elo_rating]));
+  const scheduledMatches = await db
+    .select()
+    .from(matches)
+    .where(sql`${matches.status} IN ('scheduled', 'live')`);
+  if (scheduledMatches.length > 0) {
+    const teamRows = await db.select({ id: teams.id, eloRating: teams.eloRating }).from(teams);
+    const eloByTeam = new Map(teamRows.map((t) => [t.id, updatedEloMap.get(t.id) ?? t.eloRating]));
+    await Promise.all(
+      scheduledMatches.map((sm) => {
+        const hElo = eloByTeam.get(sm.homeTeamId) ?? 1500;
+        const aElo = eloByTeam.get(sm.awayTeamId) ?? 1500;
+        const odds = deriveRealisticMarketOdds(hElo, aElo);
+        return db
+          .update(matches)
+          .set({
+            marketOddsHome: odds.home,
+            marketOddsDraw: odds.draw,
+            marketOddsAway: odds.away,
+            updatedAt: new Date(),
+          })
+          .where(eq(matches.id, sm.id));
+      })
+    );
+  }
+
   return {
     updatedPlayers: pyResult.updated_player_stats.length,
     updatedMatches: changedMatches.length,
@@ -1415,7 +1442,7 @@ function findTeamMatch<T extends { name: string }>(name: string, byLower: Map<st
   return undefined;
 }
 
-function deriveRealisticMarketOdds(homeElo: number, awayElo: number): {
+export function deriveRealisticMarketOdds(homeElo: number, awayElo: number): {
   home: number;
   draw: number;
   away: number;

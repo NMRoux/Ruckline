@@ -18,6 +18,7 @@ import type {
 } from '../types/rugby.ts';
 import { AiBriefingPanel } from './AiBriefingPanel.tsx';
 import { EvBand } from './EvBand.tsx';
+import { InfoTooltip } from './InfoTooltip.tsx';
 import { SearchableSelect, type SearchableOption } from './SearchableSelect.tsx';
 
 interface MatchAnalysisResponse {
@@ -116,7 +117,7 @@ export function UpcomingMatchesView({ scope }: UpcomingMatchesViewProps) {
           fx.status === 'live'
             ? `${fx.homeScore ?? 0}–${fx.awayScore ?? 0}`
             : fx.marketOddsHome && fx.marketOddsAway
-            ? `H ${fx.marketOddsHome.toFixed(2)} · A ${fx.marketOddsAway.toFixed(2)}`
+            ? `Odds H ${fx.marketOddsHome.toFixed(2)} · A ${fx.marketOddsAway.toFixed(2)}`
             : fx.matchDate,
         metricTone: fx.status === 'live' ? 'red' : 'yellow',
         keywords: `${fx.competitionName} ${fx.venueName || ''} ${fx.homeShortName} ${fx.awayShortName}`,
@@ -174,10 +175,20 @@ export function UpcomingMatchesView({ scope }: UpcomingMatchesViewProps) {
         <div className="space-y-6">
           {/* Top Fixture Selector Bar */}
           <div className="ev-panel p-5">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <InfoTooltip
+                label={
+                  <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
+                    Select Upcoming or Live Fixture ({displayedFixtures.length} available)
+                  </span>
+                }
+                title="Pre-Match Decimal Odds Indicator"
+                description="Each scheduled fixture shows implied decimal betting odds (Odds H / A) derived from each team's current Elo rating, home-field advantage, and standard bookmaker margin (lower odds = stronger favorite)."
+              />
+            </div>
             <div className="grid grid-cols-1 items-end gap-4 lg:grid-cols-12">
               <div className="lg:col-span-9">
                 <SearchableSelect
-                  label={`Select Upcoming or Live Fixture (${displayedFixtures.length} available)`}
                   placeholder="Choose a match for odds, predictions & H2H..."
                   searchPlaceholder="Search by team, competition, or venue..."
                   options={fixtureOptions}
@@ -270,7 +281,7 @@ export function UpcomingMatchesView({ scope }: UpcomingMatchesViewProps) {
                     </div>
                     {consensus && (
                       <div className="mt-1.5 tabular-data text-xs font-bold text-white">
-                        Confidence {consensus.confidence.toFixed(0)}%
+                        Confidence {consensus.confidence.toFixed(1)}%
                       </div>
                     )}
                   </div>
@@ -332,7 +343,7 @@ export function UpcomingMatchesView({ scope }: UpcomingMatchesViewProps) {
                   Multi-Model Predictions, Confidence &amp; Market Odds Edge
                 </h2>
                 <p className="mt-1 text-xs text-[#9DA4B2]">
-                  Market Odds ·{' '}
+                  Implied Market Odds (Decimal) ·{' '}
                   <span className="font-bold text-[#60A5FA]">
                     Home {analysis.match.marketOddsHome?.toFixed(2) ?? '—'}
                   </span>{' '}
@@ -373,12 +384,53 @@ export function UpcomingMatchesView({ scope }: UpcomingMatchesViewProps) {
               <table className="ev-table">
                 <thead>
                   <tr>
-                    <th>Trained Model</th>
-                    <th className="text-right">Pred Score</th>
-                    <th className="text-right">H / D / A Prob</th>
-                    <th className="text-right">Fair Odds (H/A)</th>
-                    <th className="text-right">Value Edge</th>
-                    <th className="text-right">Confidence</th>
+                    <th>
+                      <InfoTooltip
+                        label="Trained Model"
+                        title="Saved ML Model"
+                        description="Saved Python model from your PostgreSQL registry, displayed alongside its algorithm family and historical out-of-sample accuracy."
+                      />
+                    </th>
+                    <th className="text-right">
+                      <InfoTooltip
+                        align="right"
+                        label="Pred Score"
+                        title="Predicted Scoreline"
+                        description="Expected full-time score (Home – Away points) projected from the model's expected point margin or Poisson scoring intensity."
+                      />
+                    </th>
+                    <th className="text-right">
+                      <InfoTooltip
+                        align="right"
+                        label="H / D / A Prob"
+                        title="3-Way Outcome Probabilities"
+                        description="Calibrated probability split for Home Win / Draw / Away Win summing to 100%, computed from pre-match ratings, rolling form, and H2H features."
+                      />
+                    </th>
+                    <th className="text-right">
+                      <InfoTooltip
+                        align="right"
+                        label="Fair Odds (H/A)"
+                        title="Model Fair Decimal Odds"
+                        description="Zero-margin decimal odds implied directly by this model (1 ÷ win probability). Lower fair odds than market odds indicate potential betting value."
+                      />
+                    </th>
+                    <th className="text-right">
+                      <InfoTooltip
+                        align="right"
+                        label="Value Edge"
+                        title="Expected Value Edge (%)"
+                        description="Calculated as (Model Win Prob × Market Decimal Odds − 1) × 100 for the stronger side. Positive gold percentages mean the model rates that side higher than the market line."
+                      />
+                    </th>
+                    <th className="text-right">
+                      <InfoTooltip
+                        align="right"
+                        label="Confidence"
+                        title="Decision Confidence (0–99%)"
+                        description="Shannon-Brier certainty measuring how decisively this model separates Home vs Away after accounting for draw risk (~5% = coin flip, ~50% = clear favorite, 80%+ = heavy favorite)."
+                      />
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -481,25 +533,46 @@ export function UpcomingMatchesView({ scope }: UpcomingMatchesViewProps) {
 
               <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3 text-center">
                 <div className="ev-panel-deep p-4">
-                  <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#60A5FA]">
-                    {analysis.match.homeShortName} Avg Pts
-                  </div>
+                  <InfoTooltip
+                    align="center"
+                    label={
+                      <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#60A5FA]">
+                        {analysis.match.homeShortName} Avg Pts
+                      </span>
+                    }
+                    title="Head-to-Head Scoring Average"
+                    description={`Mean points scored per fixture by ${analysis.match.homeTeamName} across all recorded head-to-head meetings (both home and away legs).`}
+                  />
                   <div className="mt-1.5 tabular-data text-2xl font-extrabold text-white">
                     {analysis.headToHead.avgHomePoints.toFixed(1)}
                   </div>
                 </div>
                 <div className="ev-panel-deep p-4">
-                  <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
-                    Meetings Recorded
-                  </div>
+                  <InfoTooltip
+                    align="center"
+                    label={
+                      <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#9DA4B2]">
+                        Meetings Recorded
+                      </span>
+                    }
+                    title="Direct Fixture Sample Size"
+                    description="Total completed matches between these two sides found in the rugbydata v3 historical dataset."
+                  />
                   <div className="mt-1.5 tabular-data text-2xl font-extrabold text-[#FACC15]">
                     {analysis.headToHead.totalMeetings}
                   </div>
                 </div>
                 <div className="ev-panel-deep p-4">
-                  <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#EE6C65]">
-                    {analysis.match.awayShortName} Avg Pts
-                  </div>
+                  <InfoTooltip
+                    align="center"
+                    label={
+                      <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#EE6C65]">
+                        {analysis.match.awayShortName} Avg Pts
+                      </span>
+                    }
+                    title="Head-to-Head Scoring Average"
+                    description={`Mean points scored per fixture by ${analysis.match.awayTeamName} across all recorded head-to-head meetings (both home and away legs).`}
+                  />
                   <div className="mt-1.5 tabular-data text-2xl font-extrabold text-white">
                     {analysis.headToHead.avgAwayPoints.toFixed(1)}
                   </div>
@@ -517,11 +590,43 @@ export function UpcomingMatchesView({ scope }: UpcomingMatchesViewProps) {
                   <table className="ev-table">
                     <thead>
                       <tr>
-                        <th>Date</th>
-                        <th>Competition</th>
-                        <th>Match</th>
-                        <th className="text-right">Score</th>
-                        <th className="text-right">Norm H / A</th>
+                        <th>
+                          <InfoTooltip
+                            label="Date"
+                            title="Match Date"
+                            description="Date when the historical head-to-head fixture was played."
+                          />
+                        </th>
+                        <th>
+                          <InfoTooltip
+                            label="Competition"
+                            title="Tournament / League"
+                            description="Competition or international series in which the historical fixture took place."
+                          />
+                        </th>
+                        <th>
+                          <InfoTooltip
+                            label="Match"
+                            title="Home vs Away"
+                            description="Teams listed in Home vs Away order for that specific historical meeting."
+                          />
+                        </th>
+                        <th className="text-right">
+                          <InfoTooltip
+                            align="right"
+                            label="Score"
+                            title="Full-Time Score"
+                            description="Official final scoreboard result (Home points – Away points) recorded in rugbydata v3."
+                          />
+                        </th>
+                        <th className="text-right">
+                          <InfoTooltip
+                            align="right"
+                            label="Norm H / A"
+                            title="Normalized Team Match Score"
+                            description="Total summed position-weighted player scores divided by the number of recorded players for Home and Away (0–100 scale), ensuring fair comparison regardless of squad sheet completeness."
+                          />
+                        </th>
                       </tr>
                     </thead>
                     <tbody>

@@ -15,6 +15,7 @@ from scoring_engine import (
 )
 from ml_engine import (
     ALGORITHMS_CATALOG,
+    optimize_hyperparameters,
     predict_upcoming_matches,
     run_backtest,
 )
@@ -48,6 +49,16 @@ def handle_command(cmd: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             scope=str(payload.get("scope") or "all"),
             train_ratio=float(payload.get("train_ratio") or 0.72),
             hyperparameters=payload.get("hyperparameters") or {},
+        )
+
+    if cmd == "optimize":
+        return optimize_hyperparameters(
+            algorithm=str(payload.get("algorithm") or "gradient_boosting"),
+            matches=payload.get("matches") or [],
+            teams=payload.get("teams") or [],
+            scope=str(payload.get("scope") or "all"),
+            train_ratio=float(payload.get("train_ratio") or 0.72),
+            objective=str(payload.get("objective") or "log_loss"),
         )
 
     if cmd == "train_defaults":

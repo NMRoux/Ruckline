@@ -206,6 +206,39 @@ export interface BacktestResult {
   weights_artifact: Record<string, unknown>;
 }
 
+export interface OptimizationTrial {
+  trial: number;
+  params: Record<string, unknown>;
+  val_accuracy: number;
+  val_brier_score: number;
+  val_log_loss: number;
+  val_roc_auc: number;
+}
+
+export interface HyperparamOptimizationResult {
+  algorithm: string;
+  scope: string;
+  objective: 'log_loss' | 'brier_score' | 'roc_auc' | 'accuracy';
+  trials_evaluated: number;
+  inner_train_count: number;
+  inner_val_count: number;
+  best_params: Record<string, unknown>;
+  baseline_val_metrics: {
+    accuracy: number;
+    brier_score: number;
+    log_loss: number;
+    roc_auc: number;
+  };
+  best_val_metrics: {
+    accuracy: number;
+    brier_score: number;
+    log_loss: number;
+    roc_auc: number;
+  };
+  trials: OptimizationTrial[];
+  backtest: BacktestResult;
+}
+
 export interface SavedMlModel {
   id: number;
   name: string;

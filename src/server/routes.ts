@@ -19,6 +19,7 @@ import { optionalAuth, requireAuth, type AuthRequest } from '../middleware/auth.
 import { runPythonCommand } from './pythonBridge.ts';
 import { embedTextVector, generateGroundedBriefing } from './geminiService.ts';
 import {
+  deriveRealisticMarketOdds,
   ensureDatasetReady,
   hydratePlayerFromRugbyData,
   hydrateTeamFromRugbyData,
@@ -916,6 +917,66 @@ apiRouter.post('/ml/backtest', async (req, res) => {
   }
 });
 
+apiRouter.post('/ml/optimize', async (req, res) => {
+  try {
+    await ensureDatasetReady();
+    const body = req.body || {};
+    const algorithm = String(body.algorithm || 'gradient_boosting');
+    const scope = ['all', 'national', 'club'].includes(String(body.scope)) ? String(body.scope) : 'all';
+    const rawRatio = Number(body.trainRatio ?? 0.72);
+    const trainRatio = Number.isFinite(rawRatio) ? Math.max(0.55, Math.min(0.88, rawRatio)) : 0.72;
+    const objective = ['log_loss', 'brier_score', 'roc_auc', 'accuracy'].includes(String(body.objective))
+      ? String(body.objective)
+      : 'log_loss';
+
+    const [allMatches, allTeams, allComps] = await Promise.all([
+      db.select().from(matches),
+      db.select().from(teams),
+      db.select().from(competitions),
+    ]);
+    const compMap = new Map(allComps.map((c) => [c.id, c]));
+    const teamMap = new Map(allTeams.map((t) => [t.id, t]));
+
+    const pyMatches = allMatches
+      .filter((m) => m.status === 'completed' && m.homeScore !== null && m.awayScore !== null)
+      .map((m) => ({
+        id: m.id,
+        match_date: m.matchDate,
+        status: m.status,
+        home_team_id: m.homeTeamId,
+        away_team_id: m.awayTeamId,
+        home_team_name: teamMap.get(m.homeTeamId)?.name || 'Home',
+        away_team_name: teamMap.get(m.awayTeamId)?.name || 'Away',
+        competition_tier: compMap.get(m.competitionId)?.tier || 'club',
+        home_score: m.homeScore,
+        away_score: m.awayScore,
+        home_tries: m.homeTries,
+        away_tries: m.awayTries,
+        home_normalized_score: m.homeNormalizedScore,
+        away_normalized_score: m.awayNormalizedScore,
+        market_odds_home: m.marketOddsHome,
+        market_odds_draw: m.marketOddsDraw,
+        market_odds_away: m.marketOddsAway,
+      }));
+
+    const optimizationResult = await runPythonCommand('optimize', {
+      algorithm,
+      scope,
+      train_ratio: trainRatio,
+      objective,
+      matches: pyMatches,
+      teams: allTeams.map((t) => ({ id: t.id, name: t.name, team_type: t.teamType, elo_rating: t.eloRating })),
+    });
+
+    res.json({ optimization: optimizationResult });
+  } catch (error) {
+    console.error('POST /api/ml/optimize error:', error);
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Python hyperparameter optimization failed.',
+    });
+  }
+});
+
 apiRouter.post('/ml/models', optionalAuth, async (req: AuthRequest, res) => {
   try {
     const { name, algorithm, scope, description, hyperparameters, backtest } = req.body || {};
@@ -991,7 +1052,45 @@ apiRouter.get('/matches/upcoming', async (req, res) => {
     const teamMap = new Map(allTeams.map((t) => [t.id, t]));
     const venueMap = new Map(allVenues.map((v) => [v.id, v]));
 
-    const filtered = upcomingRows
+    const refreshedUpdates: Array<Promise<unknown>> = [];
+    const hydratedUpcoming = upcomingRows.map((m) => {
+      const hTeam = teamMap.get(m.homeTeamId);
+      const aTeam = teamMap.get(m.awayTeamId);
+      const hElo = hTeam?.eloRating ?? 1500;
+      const aElo = aTeam?.eloRating ?? 1500;
+      const isStaleDefault =
+        m.marketOddsHome === null ||
+        m.marketOddsAway === null ||
+        (Math.abs((m.marketOddsHome ?? 0) - 1.78) < 0.01 &&
+          Math.abs((m.marketOddsAway ?? 0) - 2.35) < 0.01 &&
+          Math.abs(hElo - aElo) > 5);
+      if (isStaleDefault) {
+        const fresh = deriveRealisticMarketOdds(hElo, aElo);
+        refreshedUpdates.push(
+          db
+            .update(matches)
+            .set({
+              marketOddsHome: fresh.home,
+              marketOddsDraw: fresh.draw,
+              marketOddsAway: fresh.away,
+              updatedAt: new Date(),
+            })
+            .where(eq(matches.id, m.id))
+        );
+        return {
+          ...m,
+          marketOddsHome: fresh.home,
+          marketOddsDraw: fresh.draw,
+          marketOddsAway: fresh.away,
+        };
+      }
+      return m;
+    });
+    if (refreshedUpdates.length > 0) {
+      await Promise.all(refreshedUpdates);
+    }
+
+    const filtered = hydratedUpcoming
       .filter((m) => {
         const c = compMap.get(m.competitionId);
         return scope === 'all' || c?.tier === scope;
@@ -1071,19 +1170,52 @@ apiRouter.get('/matches/upcoming/:id/analysis', async (req, res) => {
       else draws++;
     }
 
+    const hTeamElo = teamMap.get(fx.homeTeamId)?.eloRating ?? 1500;
+    const aTeamElo = teamMap.get(fx.awayTeamId)?.eloRating ?? 1500;
+    let effectiveOddsHome = fx.marketOddsHome;
+    let effectiveOddsDraw = fx.marketOddsDraw;
+    let effectiveOddsAway = fx.marketOddsAway;
+    if (
+      effectiveOddsHome === null ||
+      effectiveOddsAway === null ||
+      (Math.abs((effectiveOddsHome ?? 0) - 1.78) < 0.01 &&
+        Math.abs((effectiveOddsAway ?? 0) - 2.35) < 0.01 &&
+        Math.abs(hTeamElo - aTeamElo) > 5)
+    ) {
+      const fresh = deriveRealisticMarketOdds(hTeamElo, aTeamElo);
+      effectiveOddsHome = fresh.home;
+      effectiveOddsDraw = fresh.draw;
+      effectiveOddsAway = fresh.away;
+      await db
+        .update(matches)
+        .set({
+          marketOddsHome: fresh.home,
+          marketOddsDraw: fresh.draw,
+          marketOddsAway: fresh.away,
+          updatedAt: new Date(),
+        })
+        .where(eq(matches.id, fx.id));
+    }
+    const effectiveFx = {
+      ...fx,
+      marketOddsHome: effectiveOddsHome,
+      marketOddsDraw: effectiveOddsDraw,
+      marketOddsAway: effectiveOddsAway,
+    };
+
     // Run Python multi-model inference for ALL saved models
     const pyPred = await runPythonCommand<{
       predictions_by_match: Record<string, unknown[]>;
     }>('predict', {
       upcoming_fixtures: [
         {
-          id: fx.id,
-          match_date: fx.matchDate,
-          home_team_id: fx.homeTeamId,
-          away_team_id: fx.awayTeamId,
-          market_odds_home: fx.marketOddsHome,
-          market_odds_draw: fx.marketOddsDraw,
-          market_odds_away: fx.marketOddsAway,
+          id: effectiveFx.id,
+          match_date: effectiveFx.matchDate,
+          home_team_id: effectiveFx.homeTeamId,
+          away_team_id: effectiveFx.awayTeamId,
+          market_odds_home: effectiveFx.marketOddsHome,
+          market_odds_draw: effectiveFx.marketOddsDraw,
+          market_odds_away: effectiveFx.marketOddsAway,
         },
       ],
       completed_matches: completed.map((m) => ({
@@ -1122,8 +1254,8 @@ apiRouter.get('/matches/upcoming/:id/analysis', async (req, res) => {
 
     res.json({
       match: {
-        ...formatMatchRow(fx, compMap, teamMap),
-        venueName: fx.venueId ? venueMap.get(fx.venueId)?.name ?? null : null,
+        ...formatMatchRow(effectiveFx, compMap, teamMap),
+        venueName: effectiveFx.venueId ? venueMap.get(effectiveFx.venueId)?.name ?? null : null,
       },
       homeTeam: teamSummaries.find((t) => t.id === fx.homeTeamId) ?? null,
       awayTeam: teamSummaries.find((t) => t.id === fx.awayTeamId) ?? null,
